@@ -139,7 +139,13 @@ https://你的域名/sub?cc=JP&n=10&maxrisk=30&sort=clean
 ```
 
 ### API
-- `GET /api/servers`：全部节点 JSON，每个节点附带 `quality: {clean,risk,grade,proxy,hosting,mobile,isp,...}`，支持 `?refresh=1`。
+- `GET /api/servers`：全部节点 JSON，每个节点附带 `quality: {clean,risk,grade,proxy,hosting,mobile,isp,...}` 与 `source`（`official`/`mirror`），响应含 `stats.byCountry/bySource`，支持 `?refresh=1`。
+- `GET /api/config?host=<hostName>&ip=<ip>`：镜像节点 OpenVPN 配置懒加载（返回 `configDataBase64`）。
+
+> 节点来源：官方 CSV 只是约 100 行滚动窗口（美国等稀缺国家常为 0–2 个），Worker 另合并
+> [vpngate-list-mirror](https://github.com/GeorgeXie2333/vpngate-list-mirror) 7 天滚动池
+> （固定 commit + SHA-256 校验，国家配额 US 80 / 其他 40 / 总 300，去重后合并）。
+> 镜像节点 config 按需懒加载，避免单请求子请求超限；合并快照边缘缓存 + 后台刷新。
 
 ---
 
