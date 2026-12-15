@@ -150,10 +150,10 @@ https://你的域名/sub?cc=JP&n=10&maxrisk=30&sort=clean
 
 ### 定时自动验证（Cron）
 
-Worker 带 Cron Trigger（`0 */6 * * *`，每 6 小时）：自动拉合并池，对 TCP 节点做
+Worker 带 Cron Trigger（`0 */12 * * *`，每 12 小时）：自动拉合并池，每轮只验证一个轮转子集的 TCP 节点（不全池扫），做
 TCP 连接 + OpenVPN hard-reset 探针，结果存 KV 绑定 `VERIFIED_KV`（配置见
-`worker/wrangler.toml.example`；无绑定降级 Cache API）。每轮最多探 160 个
-（并发 8、单探针超时 3.5s），超出按最久未检轮转到下一轮；记录 24 小时过期。
+`worker/wrangler.toml.example`；无绑定降级 Cache API）。每轮最多探 120 个
+（并发 8、单探针超时 3.5s），按最久未检轮转、数轮覆盖全池；记录 48 小时过期。
 订阅默认验证通过优先（显式 `sort=` 时尊重排序），`verified=1` 只留验证通过。
 
 > 口径说明：`tcpVerified` 只证明端口可达，`ovpnReset` 证明对端回了 OpenVPN

@@ -32,19 +32,19 @@ const ROLLING_MAX_ADD = 300;
 const CONFIG_FETCH_BUDGET = 24; // 单次订阅最多懒加载的镜像 config 数(子请求预算)
 
 // ============================================================
-// 定时自动验证(Cron Trigger, 每 6 小时, 见 wrangler.toml [triggers])
+// 定时自动验证(Cron Trigger, 每 12 小时, 见 wrangler.toml [triggers])
 //   scheduled() 拉合并池 -> 对 TCP 节点做 TCP 连接 + OpenVPN hard-reset 探针
 //   -> 结果存 KV 绑定 VERIFIED_KV(无绑定时降级 Cache API, 仅同 colo 可见)
 //   诚实口径: tcpVerified 只证明「端口可达」, ovpnReset 证明对端回了
 //   OpenVPN hard-reset 应答; 两者都不等于完整 OpenVPN 认证/隧道可用,
 //   tls-crypt/tls-auth 节点不会回应 hard-reset, 只能拿到 tcpVerified。
-//   UDP 节点无法用 TCP 探针验证, 不标记。验证记录 24h 过期(2 个周期未复检)。
+//   UDP 节点无法用 TCP 探针验证, 不标记。验证记录 48h 过期(约 4 个周期未复检)。
 // ============================================================
-const VERIFY_CRON = '0 */6 * * *';
-const VERIFY_PER_RUN = 160;        // 每轮最多探针数, 超出按最久未检轮转到下一轮
+const VERIFY_CRON = '0 */12 * * *';
+const VERIFY_PER_RUN = 120;        // 每轮最多探针数, 超出按最久未检轮转到下一轮
 const VERIFY_CONCURRENCY = 8;
 const VERIFY_TIMEOUT_MS = 3500;
-const VERIFY_TTL_MS = 24 * 3600 * 1000;
+const VERIFY_TTL_MS = 48 * 3600 * 1000;
 const VERIFY_HYDRATE_BUDGET = 24;  // 每轮为补端口懒加载镜像 config 的子请求预算
 const VERIFIED_KV_KEY = 'verified:v1';
 
@@ -71,7 +71,7 @@ const OTHER_MIN_SPEED = 2;    // 其他国家默认最低速度 Mbps
 const OTHER_MAX_PING = 300;   // 其他国家默认最大延迟 ms
 
 export default {
-  // Cron Trigger(每 6 小时): 自动拉池 + 验证 TCP 节点 + 存 KV, 见 runVerification
+  // Cron Trigger(每 12 小时): 自动拉池 + 验证 TCP 节点 + 存 KV, 见 runVerification
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runVerification(env, ctx).catch((e) => {
       console.log('scheduled verification failed: ' + (e && e.message ? e.message : String(e)));
@@ -1048,7 +1048,7 @@ async function saveVerifiedStore(env, store) {
   return 'none';
 }
 
-// 给节点标注验证状态; 超过 VERIFY_TTL_MS(24h)的记录视为过期不算通过
+// 给节点标注验证状态; 超过 VERIFY_TTL_MS(48h)的记录视为过期不算通过
 function annotateVerified(servers, store) {
   const now = Date.now();
   for (const s of servers) {
@@ -1188,7 +1188,7 @@ async function runVerification(env, ctx) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(VERIFY_CONCURRENCY, batch.length) }, worker));
-  // 清理过期记录(24h 未复检)与已不在池中的旧记录
+  // 清理过期记录(48h 未复检)与已不在池中的旧记录
   const inPool = new Set(snap.servers.map(verifiedKey));
   for (const k of Object.keys(store.nodes)) {
     if (now - store.nodes[k].at > VERIFY_TTL_MS || !inPool.has(k)) delete store.nodes[k];
