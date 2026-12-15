@@ -3,6 +3,16 @@ name = "vpngate-clean-mihomo"
 main = "worker.js"
 compatibility_date = "2026-07-08"
 
+# 定时自动验证: 每 12 小时拉池, 每轮轮转验证一个子集(见 worker.js runVerification)
+[triggers]
+crons = ["0 */12 * * *"]
+
+# 验证结果存储: 先 `wrangler kv namespace create VERIFIED_KV` 拿到 id 再填
+# 不绑定也能跑, 结果降级存 Cache API(per-colo, 不保证请求侧可见)
+[[kv_namespaces]]
+binding = "VERIFIED_KV"
+id = "YOUR_KV_NAMESPACE_ID"
+
 # 可选：绑定自己的自定义域名
 # [[routes]]
 # pattern = "sub.example.com"

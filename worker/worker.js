@@ -1,3 +1,4 @@
+import { connect } from 'cloudflare:sockets';
 // VPNGate Clean Mihomo — 单文件 Cloudflare Worker（单文件即可直接粘贴部署，无需构建步骤）
 // 衍生自 RememberOurPromise/OpenVPNGate4Mihomo (The Unlicense / public domain)
 // Authors: @ZJH233-tech & Doubao AI — 新增 IP 纯净度/风险引擎、纯净订阅、VPS 优选配套
@@ -31,6 +32,23 @@ const ROLLING_MAX_ADD = 300;
 const CONFIG_FETCH_BUDGET = 24; // 单次订阅最多懒加载的镜像 config 数(子请求预算)
 
 // ============================================================
+// 定时自动验证(Cron Trigger, 每 12 小时, 见 wrangler.toml [triggers])
+//   scheduled() 拉合并池 -> 对 TCP 节点做 TCP 连接 + OpenVPN hard-reset 探针
+//   -> 结果存 KV 绑定 VERIFIED_KV(无绑定时降级 Cache API, 仅同 colo 可见)
+//   诚实口径: tcpVerified 只证明「端口可达」, ovpnReset 证明对端回了
+//   OpenVPN hard-reset 应答; 两者都不等于完整 OpenVPN 认证/隧道可用,
+//   tls-crypt/tls-auth 节点不会回应 hard-reset, 只能拿到 tcpVerified。
+//   UDP 节点无法用 TCP 探针验证, 不标记。验证记录 48h 过期(约 4 个周期未复检)。
+// ============================================================
+const VERIFY_CRON = '0 */12 * * *';
+const VERIFY_PER_RUN = 120;        // 每轮最多探针数, 超出按最久未检轮转到下一轮
+const VERIFY_CONCURRENCY = 8;
+const VERIFY_TIMEOUT_MS = 3500;
+const VERIFY_TTL_MS = 48 * 3600 * 1000;
+const VERIFY_HYDRATE_BUDGET = 24;  // 每轮为补端口懒加载镜像 config 的子请求预算
+const VERIFIED_KV_KEY = 'verified:v1';
+
+// ============================================================
 // 合并订阅(?mode=merged)专用：自建「日本承载IP落地」VLESS-Reality 节点
 //   该节点落在 VPS 本机出口 IP(承载IP)，不经过 VPNGate tun0 住宅落地
 // ⚠️ 私有参数请自行填写后再部署,切勿把真实 IP/UUID/密钥提交到公开仓库
@@ -53,14 +71,20 @@ const OTHER_MIN_SPEED = 2;    // 其他国家默认最低速度 Mbps
 const OTHER_MAX_PING = 300;   // 其他国家默认最大延迟 ms
 
 export default {
+  // Cron Trigger(每 12 小时): 自动拉池 + 验证 TCP 节点 + 存 KV, 见 runVerification
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runVerification(env, ctx).catch((e) => {
+      console.log('scheduled verification failed: ' + (e && e.message ? e.message : String(e)));
+    }));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const p = url.pathname.replace(/\/+$/, '') || '/';
     try {
-      if (p === '/api/servers') return await handleServersApi(request, ctx);
+      if (p === '/api/servers') return await handleServersApi(request, env, ctx);
       if (p === '/api/config') return await handleConfigApi(request, ctx);
       if (p === '/sub' || p === '/mihomo' || p === '/clash' || p === '/subscribe') {
-        return await handleSubscription(url, ctx);
+        return await handleSubscription(url, env, ctx);
       }
       if (p === '/' || p === '/index.html') {
         return new Response(HTML_PAGE, {
@@ -131,7 +155,9 @@ function selectRollingCandidates(servers, existing, nowMs) {
       if (existing.has(key)) continue;
       existing.add(key);
       const targets = Array.isArray(sv.probe_targets) ? sv.probe_targets : [];
-      const protoHint = String((targets[0] || {}).protocol || (targets[0] || {}).proto || '').toLowerCase();
+      const tcpTarget = targets.find((x) => String((x || {}).protocol || (x || {}).proto || '').toLowerCase() === 'tcp') || targets[0] || {};
+      const protoHint = String(tcpTarget.protocol || tcpTarget.proto || '').toLowerCase();
+      const portHint = Number(tcpTarget.port || tcpTarget.remote_port || tcpTarget.remotePort) || 0;
       out.push({
         hostName: String(sv.hostname).trim(),
         ip: String(sv.ip).trim(),
@@ -150,6 +176,7 @@ function selectRollingCandidates(servers, existing, nowMs) {
         configDataBase64: '', // 懒加载，见 hydrateConfig / /api/config
         source: 'mirror',
         proto: protoHint === 'tcp' || protoHint === 'udp' ? protoHint : '',
+        port: portHint > 0 && portHint < 65536 ? portHint : 0,
         lastSeenAt: sv.last_seen_at || null,
         _cfg: { path: String(sv.config.path), sha256: String(sv.config.sha256 || '').toLowerCase() },
       });
@@ -271,12 +298,16 @@ async function getServers(ctx, force) {
   }
 }
 
-async function handleServersApi(request, ctx) {
+async function handleServersApi(request, env, ctx) {
   const u = new URL(request.url);
   const { servers, stats, cached } = await getServers(ctx, u.searchParams.get('refresh') === '1');
   // 附带 IP 纯净度/风险画像(ip-api 批量 + 6h 缓存; 质量源故障降级 null, 不影响列表)
   try { await enrichQuality(servers, ctx); } catch (e) {}
-  const out = servers.map((s) => {
+  const store = await loadVerifiedStore(env);
+  annotateVerified(servers, store);
+  let list = servers;
+  if (u.searchParams.get('verified') === '1') list = servers.filter((s) => s.tcpVerified);
+  const out = list.map((s) => {
     const o = Object.assign({}, s);
     o.quality = s._q || null;
     o.hasConfig = !!s.configDataBase64;
@@ -284,7 +315,8 @@ async function handleServersApi(request, ctx) {
     return o;
   });
   return jsonResponse(
-    { error: false, updatedAt: new Date().toISOString(), cached, count: out.length, stats, servers: out },
+    { error: false, updatedAt: new Date().toISOString(), cached, count: out.length,
+      stats: Object.assign({}, stats, { verified: verifiedStats(servers, store) }), servers: out },
     200,
     60
   );
@@ -482,11 +514,11 @@ const qGradeCN = (g) => (g === 'clean' ? '干净' : g === 'mid' ? '中等' : '�
 // ------------------------------------------------------------
 // 自动优选订阅
 // ------------------------------------------------------------
-async function handleSubscription(url, ctx) {
+async function handleSubscription(url, env, ctx) {
   const q = url.searchParams;
   const mode = (q.get('mode') || '').trim().toLowerCase();
-  if (mode === 'merged' || q.get('merge') === '1') return await handleMergedSubscription(q, ctx, false);
-  if (mode === 'self') return await handleMergedSubscription(q, ctx, true);
+  if (mode === 'merged' || q.get('merge') === '1') return await handleMergedSubscription(q, env, ctx, false);
+  if (mode === 'self') return await handleMergedSubscription(q, env, ctx, true);
   const opts = {
     n: clampInt(q.get('n'), 1, 30, 8),
     cc: (q.get('cc') || '').trim().toUpperCase(),
@@ -495,10 +527,13 @@ async function handleSubscription(url, ctx) {
     minSpeed: clampInt(q.get('min'), 0, 100000, 3) * 1e6, // 默认 ≥3Mbps
     group: q.get('name') || 'VPNGate',
     clean: q.get('clean') === '1',                        // 纯净模式: 只留非代理/非机房低风险 IP
+    verified: q.get('verified') === '1',                  // 只留定时验证通过(tcpVerified)的节点
+    sortExplicit: q.has('sort'),                          // 未显式指定 sort 时验证通过优先
     maxRisk: (() => { const v = clampInt(q.get('maxrisk'), 0, 100, -1); return v; })(),
   };
   const { servers, cached } = await getServers(ctx, q.get('refresh') === '1');
   await enrichQuality(servers, ctx);
+  annotateVerified(servers, await loadVerifiedStore(env));
   const picked = await pickBest(servers, opts, ctx);
   if (!picked.length) {
     return new Response('# 当前没有符合条件的 VPNGate 节点，请稍后重试或放宽参数（如 ?proto=any&min=0，纯净模式无节点时去掉 clean=1）', {
@@ -542,12 +577,17 @@ async function pickBest(servers, opts, ctx) {
     if (opts.maxRisk >= 0) {
       if (!q || q.risk > opts.maxRisk) continue;
     }
+    if (opts.verified && !s.tcpVerified) continue;
     // 镜像节点 config 未懒加载前用 proto 提示预筛(无提示不误杀，hydration 后再验)
     if (opts.proto !== 'any' && s.proto && s.proto !== opts.proto) continue;
     ok.push(s);
   }
   const pingV = (x) => (x.ping && x.ping > 0 ? x.ping : 99999);
   ok.sort((a, b) => {
+    if (!opts.sortExplicit) {
+      const dv = (b.tcpVerified ? 1 : 0) - (a.tcpVerified ? 1 : 0);
+      if (dv) return dv;
+    }
     if (opts.sort === 'clean') {
       return qRisk(a) - qRisk(b) || b.score - a.score || pingV(a) - pingV(b) || b.speed - a.speed;
     }
@@ -582,7 +622,7 @@ async function pickBest(servers, opts, ctx) {
 // ------------------------------------------------------------
 // 合并订阅: 1 个自建日本承载落地(VLESS) + 非 JP 每个国家各 1 个 L1 宽松优选
 // ------------------------------------------------------------
-async function handleMergedSubscription(q, ctx, selfOnly) {
+async function handleMergedSubscription(q, env, ctx, selfOnly) {
   const opts = {
     proto: (q.get('proto') || 'tcp').trim().toLowerCase(), // 其他国家优先协议, 默认 tcp; any=不限
     minSpeed: clampInt(q.get('min'), 0, 100000, OTHER_MIN_SPEED) * 1e6,
@@ -595,6 +635,7 @@ async function handleMergedSubscription(q, ctx, selfOnly) {
     const got = await getServers(ctx, q.get('refresh') === '1');
     cached = got.cached;
     await enrichQuality(got.servers, ctx);
+    annotateVerified(got.servers, await loadVerifiedStore(env));
     others = await pickPerCountry(got.servers, opts, ctx);
     if (!others.length) {
       return new Response('# 当前没有符合条件的非日本 VPNGate 节点，请稍后重试，或放宽参数（如 ?proto=any&min=0&maxping=500）', {
@@ -636,7 +677,8 @@ async function pickPerCountry(servers, opts, ctx) {
     byCountry.get(cc).push(s);
   }
   // 每国候选排序(协议匹配优先)，国家按最优候选综合分排序后逐国懒加载校验
-  const rank = (a, b) => b.score - a.score || pingV(a) - pingV(b) || b.speed - a.speed || riskV(a) - riskV(b);
+  const rank = (a, b) => (b.tcpVerified ? 1 : 0) - (a.tcpVerified ? 1 : 0) ||
+    b.score - a.score || pingV(a) - pingV(b) || b.speed - a.speed || riskV(a) - riskV(b);
   const countries = [...byCountry.entries()].map(([cc, list]) => {
     list.sort((a, b) => {
       const pa = opts.proto === 'any' || !a.proto || a.proto === opts.proto ? 0 : 1;
@@ -959,4 +1001,205 @@ function jsonResponse(obj, status, ttl) {
       'cache-control': ttl ? 'public, max-age=' + ttl : 'no-store',
     },
   });
+}
+
+// ------------------------------------------------------------
+// 定时自动验证: 存储 / 标注 / 探针 / 调度
+//   存储优先 KV 绑定 VERIFIED_KV(全球一致); 无绑定降级 Cache API
+//   (per-colo, cron 所在 colo 与请求 colo 不同可能看不到, 仅兜底)。
+//   记录: { ok, at, ms, ovpn, proto, port, cc } 以 host|ip 为键。
+// ------------------------------------------------------------
+function verifiedKey(s) {
+  return String(s.hostName || '').trim().toLowerCase() + '|' + String(s.ip || '').trim();
+}
+
+let verifiedMem = null; // isolate 级缓存 {t, store}
+async function loadVerifiedStore(env) {
+  if (verifiedMem && Date.now() - verifiedMem.t < 5 * 60 * 1000) return verifiedMem.store;
+  let store = null;
+  try {
+    if (env && env.VERIFIED_KV) {
+      store = await env.VERIFIED_KV.get(VERIFIED_KV_KEY, 'json');
+    } else if (typeof caches !== 'undefined' && caches.default) {
+      const hit = await caches.default.match(new Request('https://vpngate-cache.internal/verified'));
+      if (hit) store = await hit.json();
+    }
+  } catch (e) { store = null; }
+  if (!store || typeof store !== 'object' || typeof store.nodes !== 'object') {
+    store = { nodes: {}, lastRunAt: null, lastRun: null };
+  }
+  verifiedMem = { t: Date.now(), store };
+  return store;
+}
+
+async function saveVerifiedStore(env, store) {
+  verifiedMem = { t: Date.now(), store };
+  if (env && env.VERIFIED_KV) {
+    await env.VERIFIED_KV.put(VERIFIED_KV_KEY, JSON.stringify(store));
+    return 'kv';
+  }
+  if (typeof caches !== 'undefined' && caches.default) {
+    await caches.default.put(
+      new Request('https://vpngate-cache.internal/verified'),
+      new Response(JSON.stringify(store), { headers: { 'cache-control': 'public, max-age=172800' } })
+    );
+    return 'cache';
+  }
+  return 'none';
+}
+
+// 给节点标注验证状态; 超过 VERIFY_TTL_MS(48h)的记录视为过期不算通过
+function annotateVerified(servers, store) {
+  const now = Date.now();
+  for (const s of servers) {
+    const rec = store && store.nodes ? store.nodes[verifiedKey(s)] : null;
+    const fresh = rec && now - rec.at < VERIFY_TTL_MS;
+    s.tcpVerified = !!(fresh && rec.ok);
+    s.ovpnReset = !!(fresh && rec.ok && rec.ovpn);
+    s.verifiedAt = fresh ? new Date(rec.at).toISOString() : null;
+    s.verifyMs = fresh && rec.ok ? rec.ms : null;
+  }
+}
+
+function verifiedStats(servers, store) {
+  const byCountry = {};
+  let total = 0, ovpnReset = 0;
+  for (const s of servers) {
+    if (!s.tcpVerified) continue;
+    total++;
+    if (s.ovpnReset) ovpnReset++;
+    const cc = (s.countryShort || '??').toUpperCase();
+    byCountry[cc] = (byCountry[cc] || 0) + 1;
+  }
+  return {
+    total, ovpnReset, byCountry,
+    lastRunAt: store && store.lastRunAt ? new Date(store.lastRunAt).toISOString() : null,
+    cron: VERIFY_CRON,
+    method: 'tcp-connect+openvpn-hard-reset (port reachable / reset reply only, not full OpenVPN auth)',
+  };
+}
+
+// 单节点探针: TCP 连接 + 发送 OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2,
+// 读应答判 opcode。返回 {ok(TCP通), ovpn(回了hard-reset), ms}。
+// tls-crypt/tls-auth 节点不会回应, ok=true/ovpn=false 属正常。
+async function probeTcpOvpn(ip, port) {
+  const started = Date.now();
+  let socket = null;
+  try {
+    socket = connect({ hostname: ip, port }, { secureTransport: 'off', allowHalfOpen: false });
+    const opened = await Promise.race([
+      socket.opened.then(() => true),
+      new Promise((res) => setTimeout(() => res(false), VERIFY_TIMEOUT_MS)),
+    ]);
+    if (!opened) { try { socket.close(); } catch (e) {} return { ok: false, ovpn: false, ms: Date.now() - started }; }
+    const ms = Date.now() - started;
+    // hard-reset client v2: opcode 7<<3 | session id 8B | ack count 0 | packet id 0; TCP 前缀 2B 长度
+    const payload = new Uint8Array(14);
+    payload[0] = 7 << 3;
+    crypto.getRandomValues(payload.subarray(1, 9));
+    const frame = new Uint8Array(16);
+    frame[0] = 0; frame[1] = 14; frame.set(payload, 2);
+    let ovpn = false;
+    try {
+      const writer = socket.writable.getWriter();
+      await writer.write(frame);
+      writer.releaseLock();
+      const reader = socket.readable.getReader();
+      const chunks = [];
+      let got = 0;
+      const deadline = Date.now() + 1800;
+      while (got < 3 && Date.now() < deadline) {
+        const r = await Promise.race([
+          reader.read(),
+          new Promise((res) => setTimeout(() => res(null), Math.max(1, deadline - Date.now()))),
+        ]);
+        if (!r || r.done || !r.value) break;
+        chunks.push(r.value); got += r.value.length;
+      }
+      try { reader.releaseLock(); } catch (e) {}
+      if (got >= 3) {
+        const all = new Uint8Array(got);
+        let off = 0;
+        for (const c of chunks) { all.set(c, off); off += c.length; }
+        const opcode = all[2] >> 3; // 跳过 2B TCP 长度前缀
+        ovpn = opcode === 8 || opcode === 2; // HARD_RESET_SERVER_V2 / _V1
+      }
+    } catch (e) { /* TCP 已通, 应答读取失败只影响 ovpn 标记 */ }
+    try { socket.close(); } catch (e) {}
+    return { ok: true, ovpn, ms };
+  } catch (e) {
+    if (socket) { try { socket.close(); } catch (e2) {} }
+    return { ok: false, ovpn: false, ms: Date.now() - started };
+  }
+}
+
+// 节点 -> 可探针目标 {proto, port}; 官方节点解析内联 config, 镜像用 port 提示
+function probeTarget(s) {
+  if (s.configDataBase64) {
+    try {
+      const parsed = parseOvpnConfig(b64Utf8(s.configDataBase64));
+      const port = Number(parsed.remotePort) || 0;
+      if (parsed.proto && port > 0 && port < 65536) return { proto: parsed.proto, port };
+    } catch (e) {}
+    return null;
+  }
+  if (s.proto && s.port) return { proto: s.proto, port: s.port };
+  return null;
+}
+
+// Cron 主流程: 拉合并池 -> 选 TCP 候选(最久未检优先, US 优先) -> 并发探针 -> 存 KV
+async function runVerification(env, ctx) {
+  const snap = await buildSnapshot();
+  const store = await loadVerifiedStore(env);
+  const now = Date.now();
+  // 镜像 TCP 节点缺端口时, 预算内懒加载 config 补端口(子请求预算)
+  let hydrateBudget = VERIFY_HYDRATE_BUDGET;
+  for (const s of snap.servers) {
+    if (hydrateBudget <= 0) break;
+    if (!s.configDataBase64 && s.proto === 'tcp' && !s.port) {
+      hydrateBudget--;
+      await hydrateConfig(s, ctx);
+    }
+  }
+  const candidates = [];
+  for (const s of snap.servers) {
+    const target = probeTarget(s);
+    if (!target || target.proto !== 'tcp') continue; // UDP 无法 TCP 探针, 不标记
+    const rec = store.nodes[verifiedKey(s)];
+    candidates.push({ s, target, checkedAt: rec ? rec.at : 0 });
+  }
+  candidates.sort((a, b) =>
+    a.checkedAt - b.checkedAt ||
+    ((b.s.countryShort === 'US') - (a.s.countryShort === 'US')) ||
+    b.s.score - a.s.score);
+  const batch = candidates.slice(0, VERIFY_PER_RUN);
+  let okCount = 0, ovpnCount = 0, idx = 0;
+  async function worker() {
+    while (idx < batch.length) {
+      const { s, target } = batch[idx++];
+      const r = await probeTcpOvpn(s.ip, target.port);
+      store.nodes[verifiedKey(s)] = {
+        ok: r.ok, ovpn: r.ovpn, ms: r.ms, at: Date.now(),
+        proto: target.proto, port: target.port,
+        cc: (s.countryShort || '').toUpperCase(),
+      };
+      if (r.ok) okCount++;
+      if (r.ovpn) ovpnCount++;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(VERIFY_CONCURRENCY, batch.length) }, worker));
+  // 清理过期记录(48h 未复检)与已不在池中的旧记录
+  const inPool = new Set(snap.servers.map(verifiedKey));
+  for (const k of Object.keys(store.nodes)) {
+    if (now - store.nodes[k].at > VERIFY_TTL_MS || !inPool.has(k)) delete store.nodes[k];
+  }
+  store.lastRunAt = Date.now();
+  store.lastRun = {
+    pool: snap.servers.length, tcpCandidates: candidates.length,
+    probed: batch.length, ok: okCount, ovpnReset: ovpnCount,
+    rotated: candidates.length > batch.length,
+  };
+  const savedTo = await saveVerifiedStore(env, store);
+  console.log('verification run: ' + JSON.stringify(store.lastRun) + ' savedTo=' + savedTo);
+  return store.lastRun;
 }
