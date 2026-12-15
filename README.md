@@ -132,6 +132,7 @@ https://你的域名/sub?clean=1&cc=JP&sort=clean
 | `maxrisk` | 0–100 | 不限 | 风险分上限，如 `maxrisk=30` |
 | `name` | 字符串 | VPNGate | 选择组名称 |
 | `refresh` | `1` | – | 绕过缓存强制重新拉取上游 |
+| `verified` | `1` | 关 | 只留定时验证通过（`tcpVerified`）的节点 |
 
 示例：只要日本、10 个、风险≤30、按纯净度排序：
 ```text
@@ -139,13 +140,25 @@ https://你的域名/sub?cc=JP&n=10&maxrisk=30&sort=clean
 ```
 
 ### API
-- `GET /api/servers`：全部节点 JSON，每个节点附带 `quality: {clean,risk,grade,proxy,hosting,mobile,isp,...}` 与 `source`（`official`/`mirror`），响应含 `stats.byCountry/bySource`，支持 `?refresh=1`。
+- `GET /api/servers`：全部节点 JSON，每个节点附带 `quality`、`source`（`official`/`mirror`）与验证字段 `tcpVerified/ovpnReset/verifiedAt/verifyMs`，响应含 `stats.byCountry/bySource/verified`，支持 `?refresh=1`、`?verified=1`（只留验证通过）。
 - `GET /api/config?host=<hostName>&ip=<ip>`：镜像节点 OpenVPN 配置懒加载（返回 `configDataBase64`）。
 
 > 节点来源：官方 CSV 只是约 100 行滚动窗口（美国等稀缺国家常为 0–2 个），Worker 另合并
 > [vpngate-list-mirror](https://github.com/GeorgeXie2333/vpngate-list-mirror) 7 天滚动池
 > （固定 commit + SHA-256 校验，国家配额 US 80 / 其他 40 / 总 300，去重后合并）。
 > 镜像节点 config 按需懒加载，避免单请求子请求超限；合并快照边缘缓存 + 后台刷新。
+
+### 定时自动验证（Cron）
+
+Worker 带 Cron Trigger（`0 */6 * * *`，每 6 小时）：自动拉合并池，对 TCP 节点做
+TCP 连接 + OpenVPN hard-reset 探针，结果存 KV 绑定 `VERIFIED_KV`（配置见
+`worker/wrangler.toml.example`；无绑定降级 Cache API）。每轮最多探 160 个
+（并发 8、单探针超时 3.5s），超出按最久未检轮转到下一轮；记录 24 小时过期。
+订阅默认验证通过优先（显式 `sort=` 时尊重排序），`verified=1` 只留验证通过。
+
+> 口径说明：`tcpVerified` 只证明端口可达，`ovpnReset` 证明对端回了 OpenVPN
+> hard-reset 应答；两者都不等于完整 OpenVPN 认证/隧道可用。tls-crypt/tls-auth
+> 节点不会回应 hard-reset，只能拿到 `tcpVerified`；UDP 节点不标记。
 
 ---
 
